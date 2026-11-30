@@ -29,6 +29,7 @@ import { supabase }         from '../../../lib/supabase';
 import { useAuth }          from '../../../contexts/AuthContext';
 import ErrorBanner          from '../../shared/ErrorBanner';
 import { usePermissions }   from '../../../hooks/usePermissions';
+import { edgeErrorMessage } from '../../../lib/edgeError';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -721,7 +722,7 @@ export default function RoleAssignments() {
       const fnResult = fnData as { ok?: boolean; email_error?: string; error?: string } | null;
 
       if (fnErr || !fnResult?.ok) {
-        const reason = fnResult?.email_error ?? fnResult?.error ?? fnErr?.message ?? 'Unknown error';
+        const reason = await edgeErrorMessage(fnErr, fnData);
         throw new Error(reason);
       }
 

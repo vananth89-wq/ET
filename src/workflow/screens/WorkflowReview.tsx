@@ -15,6 +15,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useApproverReportDetail } from '../hooks/useApproverReportDetail';
 import { useWorkflowInstance }      from '../hooks/useWorkflowInstance';
 import { useWorkflowTasks }         from '../hooks/useWorkflowTasks';
+import { edgeErrorMessage }         from '../../lib/edgeError';
 import { TimesheetFullReview }  from '../timesheet/TimesheetBlocks';
 import { WorkflowTimeline }         from '../components/WorkflowTimeline';
 import { WorkflowStatusBadge }      from '../components/WorkflowStatusBadge';
@@ -1641,15 +1642,17 @@ export default function WorkflowReview() {
         );
         const fnResult = fnData as { ok?: boolean; email_error?: string; error?: string } | null;
 
-        if (fnErr) {
-          // Network/CORS failure — DB trigger is our fallback. Warn but don't block.
-          console.warn('activate-employee invoke failed (DB trigger will retry):', fnErr);
-        } else if (fnResult?.ok) {
+        if (fnResult?.ok) {
           activatedNow = true;
         } else {
-          const reason = fnResult?.email_error ?? fnResult?.error ?? '';
+          // supabase-js sets fnErr for ANY non-2xx, not just network trouble,
+          // and hides the function's own JSON body on fnErr.context. Reading
+          // only fnErr.message turned a stated reason into a bare
+          // "non-2xx status code" and, in the branch below, into silence.
+          const reason = await edgeErrorMessage(fnErr, fnData, '');
+          console.warn('activate-employee did not activate (DB trigger will retry):', reason);
           // "not Active" simply means this wasn't the final step — silent no-op
-          if (!/not Active/i.test(reason)) {
+          if (reason && !/not Active/i.test(reason)) {
             setInviteErrorModal({
               open: true,
               title: 'Activation Email Not Sent',

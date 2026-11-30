@@ -4,6 +4,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { usePermissions } from '../../hooks/usePermissions';
 import WorkflowGateBanner from '../../workflow/components/WorkflowGateBanner';
 import { supabase } from '../../lib/supabase';
+import { edgeErrorMessage } from '../../lib/edgeError';
 import { useEmployees } from '../../hooks/useEmployees';
 import { usePicklistValues } from '../../hooks/usePicklistValues';
 import { useDepartments } from '../../hooks/useDepartments';
@@ -1926,7 +1927,7 @@ export default function AddEmployee() {
       const fnResult = fnData as { ok?: boolean; email_sent?: boolean; email_error?: string; error?: string } | null;
 
       if (fnError || !fnResult?.ok) {
-        const reason = fnResult?.email_error ?? fnResult?.error ?? fnError?.message ?? 'Unknown error';
+        const reason = await edgeErrorMessage(fnError, fnData);
         await supabase.rpc('mark_invite_failed', {
           p_employee_id: empUUID!,
           p_error:       reason,

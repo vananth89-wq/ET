@@ -7,6 +7,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '../../../lib/supabase';
 import { usePermissions } from '../../../hooks/usePermissions';
+import { edgeErrorMessage } from '../../../lib/edgeError';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -276,7 +277,7 @@ export default function PasswordResetAdmin() {
     const fnResult = fnData as { ok?: boolean; email_error?: string; error?: string } | null;
 
     if (fnErr || !fnResult?.ok) {
-      const reason = fnResult?.email_error ?? fnResult?.error ?? fnErr?.message ?? 'Unknown error';
+      const reason = await edgeErrorMessage(fnErr, fnData);
       setRelinkResult({ empId: emp.id, ok: false, msg: `Could not send activation email: ${reason}` });
       setRelinking(null);
       return;

@@ -3,6 +3,7 @@ import { validateMobile, mobilePlaceholder, mobileHint } from '../../utils/valid
 import { validatePassportNumber, validatePassportValidity, passportNumberPlaceholder, passportNumberHint, passportValidityHint } from '../../utils/validatePassport';
 import { validateIdentityNumber, idNumberPlaceholder, idNumberHint, defaultExpiryDate, idValidityLabel } from '../../utils/validateIdentity';
 import { supabase } from '../../lib/supabase';
+import { usePendingEmailChange } from '../../hooks/usePendingEmailChange';
 import WorkflowGateBanner from '../../workflow/components/WorkflowGateBanner';
 import { useEmployees } from '../../hooks/useEmployees';
 import { usePicklistValues } from '../../hooks/usePicklistValues';
@@ -134,6 +135,12 @@ export default function EmployeeEditPanel({ emp, onClose, onSaved, initialEmploy
 
   // Local copy of the employee kept in sync after each section save
   const [liveEmp, setLiveEmp] = useState<FullEmployee>(emp);
+
+  // mig 761: business_email is the system of record, but the login does not move
+  // until the new address is verified. Between those two moments the record and
+  // the sign-in disagree, and nothing used to say so.
+  const emailChange = usePendingEmailChange(liveEmp.id as string | undefined);
+  const [emailChangeMsg, setEmailChangeMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving,  setSaving]  = useState(false);
 
   // Employee Record
@@ -1553,6 +1560,65 @@ export default function EmployeeEditPanel({ emp, onClose, onSaved, initialEmploy
                 placeholder="name@prowessinfotech.co.in" required
               />
               <FieldError msg={errors.businessEmail} />
+              {emailChange.change && (() => {
+                const ch = emailChange.change;
+                // send-email-change-verification owns email_status. 'skipped' and
+                // 'failed' are its two ways of saying the mail never left. NULL
+                // means the request was queued and the function has not answered
+                // — fine for a few seconds, a stall once minutes have passed.
+                const unanswered =
+                  !ch.email_status &&
+                  Date.now() - new Date(ch.requested_at).getTime() > 10 * 60 * 1000;
+                const stalled =
+                  ch.email_status === 'skipped' || ch.email_status === 'failed' || unanswered;
+                return (
+                <div className="email-change-pending">
+                  <div className="ecp-head">
+                    <i className={`fa-solid ${stalled
+                      ? 'fa-triangle-exclamation' : 'fa-hourglass-half'}`} />
+                    <b>{stalled
+                      ? 'Sign-in address change stalled'
+                      : 'Sign-in address change pending'}</b>
+                  </div>
+                  <p>
+                    Signs in with <code>{ch.old_email}</code> until{' '}
+                    <code>{ch.new_email}</code> is confirmed from that inbox.
+                  </p>
+                  {stalled ? (
+                    <p className="ecp-why">
+                      {unanswered
+                        ? 'The verification email was queued but never confirmed as sent.'
+                        : `The verification email was not sent${
+                            ch.error_message ? `: ${ch.error_message}` : '.'}`}
+                    </p>
+                  ) : (
+                    <p className="ecp-why">
+                      Link expires {new Date(ch.expires_at).toLocaleDateString()}.
+                    </p>
+                  )}
+                  <div className="ecp-actions">
+                    <button type="button" disabled={emailChange.busy}
+                      onClick={async () => {
+                        const r = await emailChange.resend();
+                        setEmailChangeMsg({ ok: r.ok, text: r.message });
+                      }}>
+                      {emailChange.busy ? 'Working…' : 'Re-send verification'}
+                    </button>
+                    <button type="button" className="ecp-cancel" disabled={emailChange.busy}
+                      onClick={async () => {
+                        const r = await emailChange.cancel();
+                        setEmailChangeMsg({ ok: r.ok, text: r.message });
+                        if (r.ok) setDBizEmail(emailChange.change?.old_email ?? dBizEmail);
+                      }}>
+                      Cancel change
+                    </button>
+                  </div>
+                  {emailChangeMsg && (
+                    <p className={emailChangeMsg.ok ? 'ecp-ok' : 'ecp-err'}>{emailChangeMsg.text}</p>
+                  )}
+                </div>
+                );
+              })()}
             </div>
             <div className={`form-group ${errors.personalEmail ? 'form-group--error' : ''}`}>
               <label><i className="fa-solid fa-envelope-open fa-fw" /> Personal Email</label>

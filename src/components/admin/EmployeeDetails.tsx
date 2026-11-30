@@ -8,6 +8,8 @@ import { useCurrencies }               from '../../hooks/useCurrencies';
 import ErrorBanner                     from '../shared/ErrorBanner';
 import EmployeeEditPanel               from './EmployeeEditPanel';
 import { supabase }                    from '../../lib/supabase';
+import { edgeErrorMessage }            from '../../lib/edgeError';
+import { usePendingEmailChangeIds }     from '../../hooks/usePendingEmailChange';
 // useNavigate removed — edit now uses inline EmployeeEditPanel
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -247,8 +249,24 @@ export default function EmployeeDetails() {
   const [resendingIds,  setResendingIds]  = useState<Set<string>>(new Set());
   const [resendModal,   setResendModal]   = useState<{ ok: boolean; text: string } | null>(null);
 
+  // A pending login-address change (mig 761) means business_email is NOT yet the
+  // address this person signs in with. Inviting against it would create a second
+  // auth account rather than mail the one they already have.
+  const { pendingIds: emailChangePendingIds } =
+    usePendingEmailChangeIds(employees.map((e: FullEmployee) => e.id as string).filter(Boolean));
+
   async function handleResendInvite(emp: FullEmployee) {
     if (!emp.id) return;
+    if (emailChangePendingIds.has(emp.id as string)) {
+      setResendModal({
+        ok: false,
+        text: 'This employee has a sign-in address change still awaiting confirmation, '
+            + 'so Business Email is not yet the address they log in with. Open the '
+            + 'employee and resolve the pending change before sending an invite — '
+            + 'inviting now would create a second account.',
+      });
+      return;
+    }
     setResendingIds(prev => new Set(prev).add(emp.id));
     setResendModal(null);
     try {
@@ -269,7 +287,7 @@ export default function EmployeeDetails() {
       const fnResult = fnData as { ok?: boolean; email_error?: string; error?: string } | null;
 
       if (fnErr || !fnResult?.ok) {
-        const reason = fnResult?.email_error ?? fnResult?.error ?? fnErr?.message ?? 'Unknown error';
+        const reason = await edgeErrorMessage(fnErr, fnData);
         await supabase.rpc('mark_invite_failed', {
           p_employee_id: emp.id,
           p_error:       reason,
@@ -598,6 +616,13 @@ export default function EmployeeDetails() {
                             >
                               <i className="fa-solid fa-pen-to-square" />
                             </button>
+                            {emailChangePendingIds.has(emp.id as string) && (
+                              <i
+                                className="fa-solid fa-hourglass-half"
+                                title="Sign-in address change awaiting confirmation — Business Email is not yet the login"
+                                style={{ color: '#D97706', marginInlineEnd: 4 }}
+                              />
+                            )}
                             {/* Resend Invite — Active employees only; RPC validates no-auth-account server-side */}
                             {(emp.status === 'Active' || !emp.status) && (
                               <button

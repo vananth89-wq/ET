@@ -7,17 +7,30 @@
  *
  * Sequence:
  *   1. Verify caller JWT + permission (hire_employee.edit OR super admin)
- *   2. Look up the employee's business_email
- *   3. Create auth.users row via admin API (if not exists)
+ *   2. Load the employee
+ *   3. Resolve their auth user by profiles.employee_id → getUserById.
+ *      profiles.id IS auth.users.id, so this answers "do they have a login"
+ *      without caring which address that login currently carries. Falls back
+ *      to a full paginated email scan only when there is no profile row.
+ *   4. Create auth.users row via admin API, but ONLY if steps 3 found nothing
  *      → handle_new_user trigger fires: creates profile, links to
  *        employee, grants ESS, stamps invite_accepted_at, marks
  *        employee_invites row as accepted
- *   4. Belt+suspenders: call link_profile_to_employee in case trigger
- *      is missing on target env
- *   5. Generate a Supabase password-recovery link
- *   6. Email the link via Resend (uses the recovery template style —
+ *   5. Belt+suspenders: call link_profile_to_employee in case trigger
+ *      is missing on target env (skipped when a profile row already linked)
+ *   6. Generate a Supabase password-recovery link FOR THE LOGIN ADDRESS
+ *   7. Email the link via Resend (uses the recovery template style —
  *      "Set your Prowess password", not "magic link")
- *   7. Return outcome to the client
+ *   8. Return outcome, including whether business_email and the login
+ *      currently disagree (an email change awaiting confirmation)
+ *
+ * Why not business_email: migration 761 made employees.business_email the
+ * record of what the address SHOULD be, while auth.users.email only moves
+ * once the employee confirms the change. The two legitimately disagree for
+ * the life of a pending change, so business_email cannot be used to find or
+ * to mail an existing login. It is used here for exactly two things: the
+ * address to search for when no profile exists, and the address to create a
+ * genuinely new account with.
  *
  * On failure: caller (client) should call mark_invite_failed RPC.
  *
@@ -53,7 +66,18 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') {
     return new Response('Method Not Allowed', { status: 405, headers: CORS_HEADERS });
   }
+  try {
+    return await handleActivate(req);
+  } catch (e) {
+    // Without this, an unexpected throw reaches the browser as the bare
+    // "Edge Function returned a non-2xx status code" with no body to read.
+    const msg = (e as Error)?.message ?? String(e);
+    console.error('activate-employee: unhandled error', msg);
+    return json({ ok: false, error: `Unhandled server error: ${msg}` }, 500);
+  }
+});
 
+async function handleActivate(req: Request): Promise<Response> {
   const supabaseUrl    = Deno.env.get('SUPABASE_URL')!;
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
   const resendApiKey   = Deno.env.get('RESEND_API_KEY');
@@ -156,20 +180,71 @@ Deno.serve(async (req: Request) => {
     return json({ ok: false, error: `Employee status is ${emp.status}, not Active` }, 400);
   }
 
-  // ── 5. Check if auth user already exists ─────────────────────────────────
-  //     Supabase JS v2 has no getUserByEmail — list + filter is the pattern.
-  const { data: existingList } = await adminClient.auth.admin.listUsers({
-    page: 1, perPage: 200,
-  });
-  const existing = existingList?.users.find(
-    u => (u.email ?? '').toLowerCase() === emp.business_email.toLowerCase()
-  );
+  // ── 5. Resolve the auth user ─────────────────────────────────────────────
+  //
+  // profiles.id IS auth.users.id, and profiles.employee_id is the link this
+  // app controls. That makes the profile row the authoritative answer to
+  // "does this employee have a login", and it is immune to both ways the old
+  // business_email lookup got it wrong:
+  //
+  //   1. Migration 761 made employees.business_email the record of what the
+  //      address SHOULD be, while auth.users.email only moves once the
+  //      employee confirms the change. Keying off business_email during an
+  //      outstanding change finds nobody, concludes the employee needs a
+  //      brand new account, and creates a DUPLICATE for someone who already
+  //      has a login under their old address.
+  //   2. listUsers({ page: 1, perPage: 200 }) only ever saw the first 200
+  //      accounts. Past that an existing user looked absent, and createUser
+  //      was called for an address auth had already registered.
+  //
+  // The recovery link then goes to the address that actually signs in --
+  // auth.users.email -- not to business_email.
+  let authUserId: string | null = null;
+  let authEmail:  string | null = null;
 
+  const { data: profileRow } = await adminClient
+    .from('profiles')
+    .select('id')
+    .eq('employee_id', employee_id)
+    .maybeSingle();
+
+  if (profileRow?.id) {
+    const { data: byId, error: byIdErr } = await adminClient.auth.admin.getUserById(
+      profileRow.id as string,
+    );
+    if (byIdErr) {
+      return json({
+        ok:    false,
+        error: `Employee is linked to profile ${profileRow.id}, but that auth user `
+             + `could not be read: ${byIdErr.message}`,
+      }, 500);
+    }
+    if (byId?.user) {
+      authUserId = byId.user.id;
+      authEmail  = byId.user.email ?? null;
+    }
+  }
+
+  // No profile row: a genuinely un-activated hire, or an account that was
+  // never linked (which is what the Relink button exists for). Fall back to
+  // an address lookup -- but across every page, not just the first.
+  if (!authUserId) {
+    const found = await findAuthUserByEmail(adminClient, emp.business_email);
+    if (found.error) {
+      return json({ ok: false, error: `Could not search existing accounts: ${found.error}` }, 500);
+    }
+    if (found.user) {
+      authUserId = found.user.id;
+      authEmail  = found.user.email ?? null;
+    }
+  }
+
+  // ── 6. Create the account only if there genuinely isn't one ─────────────
   let createdNow = false;
-  if (!existing) {
+  if (!authUserId) {
     // Create with a throwaway password — user will set their own via recovery link
     const throwaway = crypto.randomUUID() + crypto.randomUUID();
-    const { error: createErr } = await adminClient.auth.admin.createUser({
+    const { data: created, error: createErr } = await adminClient.auth.admin.createUser({
       email:         emp.business_email,
       password:      throwaway,
       email_confirm: true, // skip confirmation email; recovery link handles login
@@ -179,17 +254,32 @@ Deno.serve(async (req: Request) => {
       return json({ ok: false, error: `Failed to create auth user: ${createErr.message}` }, 500);
     }
     createdNow = true;
+    authUserId = created?.user?.id ?? null;
+    authEmail  = created?.user?.email ?? emp.business_email;
     // handle_new_user trigger has already fired: profile + link + ESS all done
   }
 
-  // ── 6. Belt+suspenders: ensure profile is linked ─────────────────────────
-  //      (In case handle_new_user trigger is missing on target env.)
-  await adminClient.rpc('link_profile_to_employee', { p_email: emp.business_email });
+  if (!authEmail) {
+    return json({ ok: false, error: 'Resolved an auth account that carries no email address' }, 500);
+  }
 
-  // ── 7. Generate recovery link ────────────────────────────────────────────
+  // business_email and the login disagreeing is not a fault -- it is an email
+  // change still waiting on the employee. Worth reporting, not worth failing.
+  const pendingEmailChange =
+    authEmail.toLowerCase() !== emp.business_email.toLowerCase();
+
+  // ── 7. Belt+suspenders: ensure profile is linked ─────────────────────────
+  //      (In case handle_new_user trigger is missing on target env.) Skipped
+  //      when we got here from a profile row, which is itself the link.
+  //      Keyed on the login address, the one auth and profiles agree on.
+  if (!profileRow?.id) {
+    await adminClient.rpc('link_profile_to_employee', { p_email: authEmail });
+  }
+
+  // ── 8. Generate recovery link ────────────────────────────────────────────
   const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
     type:  'recovery',
-    email: emp.business_email,
+    email: authEmail,
     options: { redirectTo: `${appBaseUrl}/reset-password` },
   });
 
@@ -209,8 +299,8 @@ Deno.serve(async (req: Request) => {
     const result = await sendActivationEmail({
       resendApiKey,
       from:         emailFrom,
-      to:           emp.business_email,
-      name:         emp.name ?? emp.business_email,
+      to:           authEmail,
+      name:         emp.name ?? authEmail,
       recoveryLink,
       appBaseUrl,
     });
@@ -221,14 +311,68 @@ Deno.serve(async (req: Request) => {
   }
 
   return json({
-    ok:            emailSent,
-    created_user:  createdNow,
-    email_sent:    emailSent,
-    email_error:   emailErr,
-    recipient:     emp.business_email,
+    ok:                   emailSent,
+    created_user:         createdNow,
+    email_sent:           emailSent,
+    email_error:          emailErr,
+    // The address the link actually went to. During an outstanding email
+    // change this is the OLD address -- the one that still signs in -- so the
+    // caller can say so rather than reporting business_email and being wrong.
+    recipient:            authEmail,
+    business_email:       emp.business_email,
+    pending_email_change: pendingEmailChange,
     // recoveryLink omitted from response for security
   });
-});
+}
+
+// ─── Auth user lookup ────────────────────────────────────────────────────────
+
+/**
+ * Find an auth user by email across EVERY page.
+ *
+ * supabase-js v2 still has no getUserByEmail, so this remains a scan -- but a
+ * complete one. The previous single `perPage: 200` call was silently blind to
+ * account 201 onward: an existing user read as absent, and the caller went on
+ * to create a duplicate, or failed outright because auth already held the
+ * address.
+ *
+ * Termination is decided by GoTrue's own `nextPage`, not by whether a page
+ * came back shorter than requested. GoTrue caps per_page at its MaxRows
+ * setting, so asking for 1000 can legitimately return fewer -- treating that
+ * as "last page" would stop the scan early and recreate the exact bug this
+ * function exists to remove. MAX_PAGES is only a runaway guard.
+ *
+ * This is the fallback path. An employee with a profile row is resolved by id
+ * and never reaches here.
+ */
+async function findAuthUserByEmail(
+  admin: ReturnType<typeof createClient>,
+  email: string,
+): Promise<{ user?: { id: string; email?: string }; error?: string }> {
+  const target    = email.toLowerCase();
+  const PER_PAGE  = 1000;
+  const MAX_PAGES = 200;
+
+  let page: number | null = 1;
+  for (let guard = 0; guard < MAX_PAGES && page !== null; guard++) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage: PER_PAGE });
+    if (error) return { error: error.message };
+
+    const users = data?.users ?? [];
+    const hit   = users.find(u => (u.email ?? '').toLowerCase() === target);
+    if (hit) return { user: { id: hit.id, email: hit.email ?? undefined } };
+
+    // nextPage is null on the final page. Absent (older gotrue) -> fall back
+    // to the short-page test rather than looping forever.
+    const next = (data as { nextPage?: number | null } | null)?.nextPage;
+    page = next === undefined ? (users.length < PER_PAGE ? null : page + 1) : next;
+  }
+
+  if (page !== null) {
+    return { error: `auth user list exceeded ${MAX_PAGES} pages — lookup abandoned` };
+  }
+  return {};
+}
 
 // ─── Email sender ────────────────────────────────────────────────────────────
 

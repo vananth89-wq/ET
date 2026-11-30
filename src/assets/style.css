@@ -12086,3 +12086,40 @@ button.eoc-team-badge {
 .tm-role-name { font-size: 14px; font-weight: 500; color: #1f2937; flex: 1; }
 .tm-role-code { font-size: 12px; color: #9ca3af; font-family: monospace; }
 .tm-role-option .fa-check { color: #1d4ed8; font-size: 12px; }
+
+
+/* ── Pending sign-in address change (mig 761 / 867) ──────────────────────────
+   Sits in the same slot as the Business Email field error. The record and the
+   login disagree until the new address is confirmed; this is the only place
+   that says so. */
+.email-change-pending {
+  margin-top: 8px;
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #78350F;
+}
+.email-change-pending .ecp-head {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 13px; margin-bottom: 5px; color: #92400E;
+}
+.email-change-pending p { margin: 0 0 4px; }
+.email-change-pending code {
+  background: #FEF3C7; border-radius: 4px; padding: 1px 5px;
+  font-size: 12px; color: #78350F; word-break: break-all;
+}
+.email-change-pending .ecp-why { color: #9A6B1F; font-size: 12px; }
+.email-change-pending .ecp-actions { display: flex; gap: 8px; margin-top: 8px; }
+.email-change-pending .ecp-actions button {
+  background: #fff; border: 1px solid #FCD34D; border-radius: 6px;
+  padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 600;
+  color: #92400E; cursor: pointer;
+}
+.email-change-pending .ecp-actions button:hover:not(:disabled) { background: #FEF3C7; }
+.email-change-pending .ecp-actions button:disabled { opacity: .55; cursor: default; }
+.email-change-pending .ecp-actions .ecp-cancel { color: #7C2D12; border-color: #E7C9A9; }
+.email-change-pending .ecp-ok  { margin-top: 7px; color: #166534; font-weight: 600; }
+.email-change-pending .ecp-err { margin-top: 7px; color: #B91C1C; font-weight: 600; }
