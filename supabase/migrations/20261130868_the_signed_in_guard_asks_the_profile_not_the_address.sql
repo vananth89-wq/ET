@@ -133,9 +133,27 @@ BEGIN
 END;
 $$;
 
--- Grants carried over from 689 unchanged, restated so a replay of this file
--- leaves the same matrix rather than depending on what came before.
+-- Grants. 689 intended "authenticated only" and wrote:
+--
+--     REVOKE ALL ON FUNCTION resend_hire_invite(uuid) FROM PUBLIC;
+--
+-- which removes the PUBLIC grant and nothing else. Supabase ships
+--
+--     ALTER DEFAULT PRIVILEGES IN SCHEMA public
+--       GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role;
+--
+-- so anon holds EXECUTE *directly*, granted when the function was first
+-- created. Revoking from PUBLIC never touched it, and CREATE OR REPLACE
+-- preserves existing grants -- so anon has had EXECUTE on this admin function
+-- all along, through 689 and every migration since. The assertion below is
+-- what found it; this REVOKE is what closes it.
+--
+-- Not exploitable as it stands: the function's own gate is
+-- user_can('hire_employee','edit') OR is_super_admin(), and anon satisfies
+-- neither, so an anonymous call has always been refused at the first
+-- statement. This is defence in depth, not an incident.
 REVOKE ALL    ON FUNCTION resend_hire_invite(uuid) FROM PUBLIC;
+REVOKE ALL    ON FUNCTION resend_hire_invite(uuid) FROM anon;
 GRANT EXECUTE ON FUNCTION resend_hire_invite(uuid) TO authenticated;
 
 COMMENT ON FUNCTION resend_hire_invite(uuid) IS
@@ -192,9 +210,17 @@ $assert$;
 -- ---------------------------------------------------------------------------
 -- Additive-safety record
 --
--- No table, column, index, constraint, policy, grant on an existing object or
--- row is touched. One function body is replaced, keeping its name, signature,
--- SECURITY DEFINER and search_path.
+-- No table, column, index, constraint, policy or row is touched. One function
+-- body is replaced, keeping its name, signature, SECURITY DEFINER and
+-- search_path.
+--
+-- ONE GRANT DOES CHANGE, and it is not additive: anon loses EXECUTE on
+-- resend_hire_invite. It should never have had it (see the REVOKE above).
+-- Nothing calls this function unauthenticated -- its single caller is the
+-- Employees screen, which requires an admin session -- and anon could never
+-- get past the function's own permission gate anyway. The first push of this
+-- migration failed on the assertion that discovered the grant; the whole
+-- transaction rolled back, so Dev was left on 689's definition untouched.
 --
 -- Behaviour was diffed, not asserted: a PG16 replica was built twice -- once
 -- with resend_hire_invite as mig 689 left it, once with this migration -- and
